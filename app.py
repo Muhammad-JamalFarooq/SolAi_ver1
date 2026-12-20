@@ -898,6 +898,75 @@ def _cached_quote(capacity_kw, num_panels, system_type, battery, mtime):
     )
 
 
+def _parse_dimensions_from_text(text, power_w):
+    """Extract (length_m, width_m) from rag_summary; fall back to standard sizes."""
+    if text:
+        # Matches e.g. "2382 x 1134 mm", "2.382m × 1.134m", "2382*1134", "2.38 x 1.13 m"
+        pattern = re.compile(
+            r"(\d+(?:\.\d+)?)\s*(mm|cm|m)?\s*[x×X*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m)?",
+        )
+        m = pattern.search(text)
+        if m:
+            a, u1, b, u2 = float(m.group(1)), (m.group(2) or "").lower(), float(m.group(3)), (m.group(4) or "").lower()
+            unit = u2 or u1
+            if unit == "mm" or (not unit and (a > 500 or b > 500)):
+                a, b = a / 1000.0, b / 1000.0
+            elif unit == "cm" or (not unit and (a > 20 or b > 20)):
+                a, b = a / 100.0, b / 100.0
+            length_m, width_m = max(a, b), min(a, b)
+            if 0.5 <= length_m <= 3.5 and 0.4 <= width_m <= 2.5:
+                return round(length_m, 3), round(width_m, 3)
+
+    if power_w >= 620:
+        return 2.382, 1.134
+    elif power_w >= 540:
+        return 2.278, 1.134
+    return 2.094, 1.038
+
+
+@st.cache_data(show_spinner=False)
+def _cached_catalog_panels(mtime):
+    """Load all solar panels from solar_catalog.xlsx (catalog_items sheet)."""
+    path = quote_backend.DEFAULT_CATALOG_PATH
+    if not path.exists():
+        return []
+    df = pd.read_excel(path, sheet_name="catalog_items")
+    panels_df = df[df["category"].astype(str).str.strip().str.lower() == "panel"].copy()
+    items = []
+    for _, row in panels_df.iterrows():
+        brand = str(row.get("brand", "") or "").strip()
+        model = str(row.get("model", "") or "").strip()
+        power_w = float(row.get("power_w") or 550.0)
+        unit_price = float(row.get("unit_price") or 0.0)
+        currency = str(row.get("currency", "PKR") or "PKR").strip()
+        warranty_yrs = row.get("warranty_yrs")
+        rag_summary = str(row.get("rag_summary", "") or "").strip()
+        default_len, default_wid = _parse_dimensions_from_text(rag_summary, power_w)
+        label = f"{brand} {model} ({power_w:.0f} W)".strip()
+        items.append({
+            "label": label,
+            "brand": brand,
+            "model": model,
+            "power_w": power_w,
+            "unit_price": unit_price,
+            "currency": currency,
+            "warranty_yrs": int(warranty_yrs) if pd.notna(warranty_yrs) else None,
+            "rag_summary": rag_summary,
+            "length_m": default_len,
+            "width_m": default_wid,
+            "area_sqm": round(default_len * default_wid, 3),
+        })
+    return items
+
+
+def get_catalog_panels():
+    """Return list of panel dicts from solar_catalog.xlsx, or empty list."""
+    try:
+        return _cached_catalog_panels(catalog_mtime())
+    except Exception:
+        return []
+
+
 def reference_panel():
     """Return (panel_dict, error_message)."""
     try:
@@ -1488,35 +1557,97 @@ def page_roof():
 
     saved_roof = ss["roof"]
 
-    # ---- Panel type -------------------------------------------------------
+    # ---- Panel type (from solar_catalog.xlsx RAG data) --------------------
 
     st.write("")
 
     section_heading(
-        "Panel type",
-        "The panel size decides how many panels fit on your roof.",
+        "Panel type & dimensions",
+        "Loaded directly from solar_catalog.xlsx (catalog_items). Panel wattage and dimensions determine how many panels fit on your roof.",
     )
 
-    ss.setdefault("r_panel", saved_roof.get("panel_type", PANEL_TYPES[0]))
+    catalog_panels = get_catalog_panels()
+    if catalog_panels:
+        panel_labels = [p["label"] for p in catalog_panels]
+        panel_lookup = {p["label"]: p for p in catalog_panels}
+    else:
+        panel_labels = PANEL_TYPES
+        panel_lookup = {
+            name: {
+                "label": name,
+                "brand": name,
+                "model": "",
+                "power_w": float(roof_map.PANEL_SPECS[name]["wattage"]),
+                "unit_price": 0.0,
+                "currency": "PKR",
+                "warranty_yrs": None,
+                "rag_summary": "",
+                "length_m": 2.278,
+                "width_m": 1.134,
+                "area_sqm": float(roof_map.PANEL_SPECS[name]["area_sqm"]),
+            }
+            for name in PANEL_TYPES
+        }
+
+    default_panel_label = saved_roof.get("panel_type", panel_labels[0])
+    if default_panel_label not in panel_lookup:
+        default_panel_label = panel_labels[0]
+    ss.setdefault("r_panel", default_panel_label)
     ss.setdefault("r_usable", int(round(saved_roof.get("usable_factor", 0.80) * 100)))
 
     with st.container(border=True):
 
-        col1, col2 = st.columns(2)
+        col1, col2 = st.columns([1.3, 1.0])
 
         with col1:
             panel_type = st.selectbox(
-                "Solar panel type",
-                PANEL_TYPES,
+                "Solar panel (from catalog)",
+                panel_labels,
                 key="r_panel",
             )
+            selected_panel = panel_lookup[panel_type]
 
-            spec = roof_map.PANEL_SPECS[panel_type]
+            d1, d2, d3 = st.columns(3)
+            with d1:
+                panel_wattage = st.number_input(
+                    "Wattage (W)",
+                    min_value=100.0,
+                    max_value=1500.0,
+                    value=float(selected_panel["power_w"]),
+                    step=5.0,
+                    key=f"r_watt_{panel_type}",
+                )
+            with d2:
+                panel_length = st.number_input(
+                    "Length (m)",
+                    min_value=0.5,
+                    max_value=3.5,
+                    value=float(selected_panel["length_m"]),
+                    step=0.01,
+                    format="%.3f",
+                    key=f"r_len_{panel_type}",
+                )
+            with d3:
+                panel_width = st.number_input(
+                    "Width (m)",
+                    min_value=0.5,
+                    max_value=2.5,
+                    value=float(selected_panel["width_m"]),
+                    step=0.01,
+                    format="%.3f",
+                    key=f"r_wid_{panel_type}",
+                )
 
-            st.caption(
-                f"Typical module: {spec['wattage']:.0f} W, "
-                f"{spec['area_sqm']:.2f} m² each."
-            )
+            panel_area_sqm = round(panel_length * panel_width, 3)
+            spec = {
+                "wattage": float(panel_wattage),
+                "length_m": float(panel_length),
+                "width_m": float(panel_width),
+                "area_sqm": float(panel_area_sqm),
+                "brand": selected_panel.get("brand", ""),
+                "model": selected_panel.get("model", ""),
+                "rag_summary": selected_panel.get("rag_summary", ""),
+            }
 
         with col2:
             usable_pct = st.slider(
@@ -1527,6 +1658,23 @@ def page_roof():
                 key="r_usable",
                 help="Allows for walkways, tanks, stair covers, shade and edge setbacks.",
             )
+            price_txt = (
+                f"{selected_panel['currency']} {selected_panel['unit_price']:,.0f}/panel"
+                if selected_panel.get("unit_price")
+                else "—"
+            )
+            warranty_txt = (
+                f"{selected_panel['warranty_yrs']} yrs"
+                if selected_panel.get("warranty_yrs")
+                else "—"
+            )
+            st.caption(
+                f"**Module footprint:** {panel_length:.3f} m × {panel_width:.3f} m = {panel_area_sqm:.2f} m²  
+"
+                f"**Catalog price:** {price_txt} · **Warranty:** {warranty_txt}"
+            )
+            if selected_panel.get("rag_summary"):
+                st.info(f"**Catalog RAG info:** {selected_panel['rag_summary']}")
 
     # ---- Location ---------------------------------------------------------
 
@@ -1834,8 +1982,13 @@ def page_roof():
                 "longitude": float(longitude),
                 "polygon": [list(p) for p in polygon] if polygon else None,
                 "panel_type": panel_type,
+                "panel_brand": spec.get("brand", ""),
+                "panel_model": spec.get("model", ""),
                 "panel_wattage": spec["wattage"],
+                "panel_length_m": spec.get("length_m", 2.278),
+                "panel_width_m": spec.get("width_m", 1.134),
                 "panel_area": spec["area_sqm"],
+                "rag_summary": spec.get("rag_summary", ""),
                 "usable_factor": usable_pct / 100,
                 "source": "drawn on map" if polygon else "entered manually",
             }
