@@ -512,7 +512,7 @@ def generate_quote_pdf(
     system_label: str = "",
 ) -> bytes:
     """
-    Generate a styled, branded PDF quotation matching SolarAI's forest/emerald/amber palette.
+    Generate a styled, branded PDF quotation matching SolAi's forest/emerald/amber palette.
     """
     from datetime import datetime
     import io
@@ -540,7 +540,7 @@ def generate_quote_pdf(
     date_str = datetime.now().strftime("%B %d, %Y")
     banner = Table(
         [
-            [Paragraph("<b>SolarAI — Solar Installation Quotation</b>", title_style)],
+            [Paragraph("<b>SolAi — Solar Installation Quotation</b>", title_style)],
             [Paragraph(f"Prepared for: <b>{customer_name}</b> &nbsp;|&nbsp; {property_address} &nbsp;|&nbsp; {date_str}", sub_style)],
         ],
         colWidths=[523],
@@ -633,7 +633,7 @@ def generate_quote_pdf(
         elements.append(Spacer(1, 10))
 
     elements.append(Paragraph(
-        "<i>SolarAI provides preliminary planning information. Quotations are generated deterministically from "
+        "<i>SolAi provides preliminary planning information. Quotations are generated deterministically from "
         "the supplied catalogue and are valid for the stated period; final engineering design must be verified on site.</i>",
         note_style,
     ))
