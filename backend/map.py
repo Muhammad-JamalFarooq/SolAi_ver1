@@ -1,11 +1,14 @@
 """
 Map and roof-capacity backend (Task 2).
 
-* geocode_address()           address text -> latitude/longitude (OpenStreetMap Nominatim)
-* build_roof_map()            folium satellite map with polygon / rectangle drawing tools
-* drawings_to_polygon()       converts what streamlit-folium returns into (lat, lon) points
-* calculate_roof_capacity()   roof polygon + panel spec -> usable area, panel count, kW
-* render_roof_panel_image()   crops Esri satellite imagery around the polygon and draws panels
+* geocode_address()              address text -> latitude/longitude (OpenStreetMap Nominatim)
+* build_roof_map()               folium satellite map with polygon / rectangle drawing tools
+* drawings_to_polygon()          converts what streamlit-folium returns into (lat, lon) points
+* place_panels_in_polygon()      places rotated Portrait / Landscape solar panels inside polygon
+* find_best_panel_layout()       searches orientation & angle (0-175 deg) to maximise panel count
+* build_panel_layout_map()       interactive folium map showing the drawn roof + placed panels
+* calculate_roof_capacity()      roof polygon + panel spec -> usable area, panel count, kW
+* render_roof_panel_image()      static satellite crop + panel overlay (backup / PDF snapshot)
 
 No Streamlit imports here, so everything can be unit-tested in isolation.
 """
@@ -24,6 +27,11 @@ EARTH_RADIUS_M = 6_371_008.8
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 USER_AGENT = "SolarAI-Hackathon/1.0 (solar planning demo)"
 
+# Google Satellite tiles (high coverage in Pakistan; max_native_zoom=20)
+GOOGLE_SAT_URL = "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"
+GOOGLE_ATTRIBUTION = "Google Satellite"
+
+# Esri World Imagery fallback (max_native_zoom=18 to avoid "Map data not yet available" tiles)
 ESRI_IMAGERY_URL = (
     "https://server.arcgisonline.com/ArcGIS/rest/services/"
     "World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -31,9 +39,9 @@ ESRI_IMAGERY_URL = (
 ESRI_ATTRIBUTION = "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics"
 
 PANEL_SPECS: dict[str, dict[str, float]] = {
-    "Monocrystalline": {"wattage": 550.0, "area_sqm": 2.58},
-    "Polycrystalline": {"wattage": 380.0, "area_sqm": 1.98},
-    "TOPCon": {"wattage": 580.0, "area_sqm": 2.58},
+    "Monocrystalline": {"wattage": 550.0, "area_sqm": 2.58, "width_m": 1.134, "height_m": 2.278},
+    "Polycrystalline": {"wattage": 380.0, "area_sqm": 1.98, "width_m": 1.000, "height_m": 1.980},
+    "TOPCon": {"wattage": 580.0, "area_sqm": 2.58, "width_m": 1.134, "height_m": 2.278},
 }
 
 DEFAULT_USABLE_FACTOR = 0.80
@@ -105,7 +113,7 @@ def geocode_address(
 
 
 # ---------------------------------------------------------------------------
-# Geometry
+# Geometry & Panel Placement
 # ---------------------------------------------------------------------------
 
 def _clean_polygon(polygon_coordinates: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
@@ -160,6 +168,118 @@ def _point_in_polygon(x: float, y: float, poly: list[tuple[float, float]]) -> bo
     return inside
 
 
+def _rotate(x: float, y: float, angle_rad: float) -> tuple[float, float]:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return x * c - y * s, x * s + y * c
+
+
+def _panel_dimensions(panel_area: float, orientation: str) -> tuple[float, float]:
+    """Return (width_m, height_m) in the panel's local grid frame."""
+    short = math.sqrt(max(panel_area, 0.5) / 2.0)
+    long = max(panel_area, 0.5) / short
+    if orientation.lower() == "landscape":
+        return long, short
+    return short, long
+
+
+def place_panels_in_polygon(
+    polygon_coordinates: Iterable[Sequence[float]],
+    panel_area: float = 2.58,
+    orientation: str = "Portrait",
+    rotation_deg: float = 0.0,
+    gap_m: float = 0.12,
+    row_gap_m: float = 0.25,
+    max_panels: Optional[int] = None,
+) -> list[list[tuple[float, float]]]:
+    """
+    Place rotated rectangular solar panels strictly inside the roof polygon.
+    Returns a list of panels, where each panel is 4 (lat, lon) corner tuples.
+    """
+    points = _clean_polygon(polygon_coordinates)
+    lat0, lon0 = polygon_centroid(points)
+    cos_lat0 = math.cos(math.radians(lat0))
+
+    xy_m = [
+        (
+            EARTH_RADIUS_M * math.radians(lon - lon0) * cos_lat0,
+            EARTH_RADIUS_M * math.radians(lat - lat0),
+        )
+        for lat, lon in points
+    ]
+
+    rad = math.radians(rotation_deg)
+    # Rotate polygon into panel-aligned frame
+    poly_rot = [_rotate(x, y, -rad) for x, y in xy_m]
+
+    min_x = min(p[0] for p in poly_rot)
+    max_x = max(p[0] for p in poly_rot)
+    min_y = min(p[1] for p in poly_rot)
+    max_y = max(p[1] for p in poly_rot)
+
+    pw, ph = _panel_dimensions(panel_area, orientation)
+
+    placed_latlon: list[list[tuple[float, float]]] = []
+    y = min_y + 0.05
+    while y + ph <= max_y:
+        x = min_x + 0.05
+        while x + pw <= max_x:
+            if max_panels is not None and len(placed_latlon) >= max_panels:
+                return placed_latlon
+
+            corners_rot = [
+                (x, y),
+                (x + pw, y),
+                (x + pw, y + ph),
+                (x, y + ph),
+            ]
+            # Check all 4 corners + midpoint are inside the rotated roof polygon
+            cx, cy = x + pw / 2.0, y + ph / 2.0
+            if (
+                _point_in_polygon(cx, cy, poly_rot)
+                and all(_point_in_polygon(px, py, poly_rot) for px, py in corners_rot)
+            ):
+                corners_ll = []
+                for px, py in corners_rot:
+                    mx, my = _rotate(px, py, rad)
+                    plat = lat0 + math.degrees(my / EARTH_RADIUS_M)
+                    plon = lon0 + math.degrees(mx / (EARTH_RADIUS_M * cos_lat0))
+                    corners_ll.append((plat, plon))
+                placed_latlon.append(corners_ll)
+            x += pw + gap_m
+        y += ph + row_gap_m
+    return placed_latlon
+
+
+def find_best_panel_layout(
+    polygon_coordinates: Iterable[Sequence[float]],
+    panel_area: float = 2.58,
+    step_deg: int = 5,
+    max_panels: Optional[int] = None,
+) -> tuple[str, float, list[list[tuple[float, float]]]]:
+    """
+    Search Portrait and Landscape across 0..175 deg to find the orientation and
+    rotation angle that fits the maximum number of solar panels.
+    """
+    best_orient = "Portrait"
+    best_angle = 0.0
+    best_panels: list[list[tuple[float, float]]] = []
+
+    for orient in ("Portrait", "Landscape"):
+        for angle in range(0, 180, step_deg):
+            panels = place_panels_in_polygon(
+                polygon_coordinates,
+                panel_area=panel_area,
+                orientation=orient,
+                rotation_deg=float(angle),
+                max_panels=max_panels,
+            )
+            if len(panels) > len(best_panels):
+                best_panels = panels
+                best_orient = orient
+                best_angle = float(angle)
+    return best_orient, best_angle, best_panels
+
+
 def _latlon_to_world_px(lat: float, lon: float, zoom: int) -> tuple[float, float]:
     lat = max(-85.0511, min(85.0511, lat))
     n = 2 ** zoom
@@ -174,102 +294,71 @@ def render_roof_panel_image(
     panel_area: float = 2.58,
     usable_area_factor: float = DEFAULT_USABLE_FACTOR,
     max_panels: Optional[int] = None,
-    zoom: int = 19,
-    canvas_size: tuple[int, int] = (760, 480),
+    orientation: str = "Portrait",
+    rotation_deg: float = 0.0,
+    zoom: int = 18,
+    canvas_size: tuple[int, int] = (760, 460),
 ) -> Image.Image:
     """
-    Crop the satellite view around the drawn roof polygon and overlay
-    blue solar panel rectangles placed inside the roof boundary.
-    Falls back to a clean dark slate background if tile fetch fails.
+    Crop satellite imagery around the drawn roof polygon and overlay rotated panels.
+    Uses Google Satellite tiles first, falling back to Esri z=18.
     """
     points = _clean_polygon(polygon_coordinates)
-    lat0, lon0 = polygon_centroid(points)
-    cos_lat0 = math.cos(math.radians(lat0))
+    placed_panels = place_panels_in_polygon(
+        points,
+        panel_area=panel_area,
+        orientation=orientation,
+        rotation_deg=rotation_deg,
+        max_panels=max_panels,
+    )
 
-    # World pixel coordinates for the polygon
     px_pts = [_latlon_to_world_px(lat, lon, zoom) for lat, lon in points]
     min_wx = min(p[0] for p in px_pts)
     max_wx = max(p[0] for p in px_pts)
     min_wy = min(p[1] for p in px_pts)
     max_wy = max(p[1] for p in px_pts)
 
-    pad = 80
+    pad = 90
     cx = (min_wx + max_wx) / 2.0
     cy = (min_wy + max_wy) / 2.0
     half_w = max((max_wx - min_wx) / 2.0 + pad, canvas_size[0] / 2.0)
     half_h = max((max_wy - min_wy) / 2.0 + pad, canvas_size[1] / 2.0)
 
-    crop_x0 = int(cx - half_w)
-    crop_y0 = int(cy - half_h)
-    crop_x1 = int(cx + half_w)
-    crop_y1 = int(cy + half_h)
-    crop_w = max(1, crop_x1 - crop_x0)
-    crop_h = max(1, crop_y1 - crop_y0)
+    crop_x0, crop_y0 = int(cx - half_w), int(cy - half_h)
+    crop_x1, crop_y1 = int(cx + half_w), int(cy + half_h)
+    crop_w, crop_h = max(1, crop_x1 - crop_x0), max(1, crop_y1 - crop_y0)
 
     tx0, tx1 = crop_x0 // 256, crop_x1 // 256
     ty0, ty1 = crop_y0 // 256, crop_y1 // 256
 
-    base = Image.new("RGBA", (crop_w, crop_h), (24, 34, 30, 255))
+    base = Image.new("RGBA", (crop_w, crop_h), (28, 38, 34, 255))
     for tx in range(tx0, tx1 + 1):
         for ty in range(ty0, ty1 + 1):
-            url = ESRI_IMAGERY_URL.format(z=zoom, y=ty, x=tx)
-            try:
-                resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=5)
-                if resp.status_code == 200:
-                    tile = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-                    base.paste(tile, (tx * 256 - crop_x0, ty * 256 - crop_y0))
-            except Exception:
-                pass
+            for tile_url in (
+                GOOGLE_SAT_URL.format(x=tx, y=ty, z=zoom),
+                ESRI_IMAGERY_URL.format(z=zoom, y=ty, x=tx),
+            ):
+                try:
+                    resp = requests.get(tile_url, headers={"User-Agent": USER_AGENT}, timeout=5)
+                    if resp.status_code == 200 and len(resp.content) > 1000:
+                        tile = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+                        base.paste(tile, (tx * 256 - crop_x0, ty * 256 - crop_y0))
+                        break
+                except Exception:
+                    continue
 
     overlay = Image.new("RGBA", (crop_w, crop_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay, "RGBA")
 
     local_poly = [(x - crop_x0, y - crop_y0) for x, y in px_pts]
-    draw.polygon(local_poly, fill=(242, 181, 68, 45), outline=(242, 181, 68, 240))
+    draw.polygon(local_poly, fill=(242, 181, 68, 45), outline=(242, 181, 68, 255))
 
-    # Place solar panel grid in local metres, then project onto image pixels
-    xy_m = [
-        (
-            EARTH_RADIUS_M * math.radians(lon - lon0) * cos_lat0,
-            EARTH_RADIUS_M * math.radians(lat - lat0),
-        )
-        for lat, lon in points
-    ]
-    min_mx = min(p[0] for p in xy_m)
-    max_mx = max(p[0] for p in xy_m)
-    min_my = min(p[1] for p in xy_m)
-    max_my = max(p[1] for p in xy_m)
-
-    panel_w = math.sqrt(max(panel_area, 0.5) / 2.0)
-    panel_h = max(panel_area, 0.5) / panel_w
-    gap = 0.15
-
-    placed_count = 0
-    y = min_my + gap
-    while y + panel_h <= max_my:
-        x = min_mx + gap
-        while x + panel_w <= max_mx:
-            if max_panels is not None and placed_count >= max_panels:
-                break
-            corners_m = [
-                (x, y),
-                (x + panel_w, y),
-                (x + panel_w, y + panel_h),
-                (x, y + panel_h),
-            ]
-            if all(_point_in_polygon(cx_m, cy_m, xy_m) for cx_m, cy_m in corners_m):
-                corners_px = []
-                for cx_m, cy_m in corners_m:
-                    plat = lat0 + math.degrees(cy_m / EARTH_RADIUS_M)
-                    plon = lon0 + math.degrees(cx_m / (EARTH_RADIUS_M * cos_lat0))
-                    wx, wy = _latlon_to_world_px(plat, plon, zoom)
-                    corners_px.append((wx - crop_x0, wy - crop_y0))
-                draw.polygon(corners_px, fill=(18, 72, 145, 220), outline=(145, 205, 255, 255))
-                placed_count += 1
-            x += panel_w + gap
-        if max_panels is not None and placed_count >= max_panels:
-            break
-        y += panel_h + gap
+    for corners_ll in placed_panels:
+        corners_px = []
+        for plat, plon in corners_ll:
+            wx, wy = _latlon_to_world_px(plat, plon, zoom)
+            corners_px.append((wx - crop_x0, wy - crop_y0))
+        draw.polygon(corners_px, fill=(25, 118, 210, 230), outline=(225, 245, 255, 255))
 
     combined = Image.alpha_composite(base, overlay).convert("RGB")
     if combined.size != canvas_size:
@@ -317,13 +406,13 @@ def calculate_roof_capacity(
 
 
 # ---------------------------------------------------------------------------
-# Map for drawing the roof
+# Maps (Drawing Map + Panel Layout Map)
 # ---------------------------------------------------------------------------
 
 def build_roof_map(
     center_lat: float,
     center_lon: float,
-    zoom: int = 19,
+    zoom: int = 18,
     polygon: Optional[Sequence[Sequence[float]]] = None,
 ):
     import folium
@@ -331,16 +420,24 @@ def build_roof_map(
 
     fmap = folium.Map(
         location=[center_lat, center_lon],
-        zoom_start=zoom,
+        zoom_start=min(zoom, 19),
         max_zoom=21,
         tiles=None,
         control_scale=True,
     )
+    # Google Satellite as default (reliable coverage in Pakistan at high zoom)
+    folium.TileLayer(
+        tiles=GOOGLE_SAT_URL,
+        attr=GOOGLE_ATTRIBUTION,
+        name="Google Satellite",
+        max_native_zoom=20,
+        max_zoom=21,
+    ).add_to(fmap)
     folium.TileLayer(
         tiles=ESRI_IMAGERY_URL,
         attr=ESRI_ATTRIBUTION,
-        name="Satellite",
-        max_native_zoom=19,
+        name="Esri Satellite",
+        max_native_zoom=18,
         max_zoom=21,
     ).add_to(fmap)
     folium.TileLayer(
@@ -382,6 +479,71 @@ def build_roof_map(
         edit_options={"edit": True, "remove": True},
     ).add_to(fmap)
 
+    folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
+    return fmap
+
+
+def build_panel_layout_map(
+    polygon: Sequence[Sequence[float]],
+    placed_panels: list[list[tuple[float, float]]],
+    zoom: int = 19,
+):
+    """
+    Build an interactive folium satellite map showing the yellow roof outline
+    and every placed blue solar panel rectangle cleanly inside it.
+    """
+    import folium
+
+    points = _clean_polygon(polygon)
+    lat0, lon0 = polygon_centroid(points)
+
+    fmap = folium.Map(
+        location=[lat0, lon0],
+        zoom_start=min(zoom, 20),
+        max_zoom=22,
+        tiles=None,
+        control_scale=True,
+    )
+    folium.TileLayer(
+        tiles=GOOGLE_SAT_URL,
+        attr=GOOGLE_ATTRIBUTION,
+        name="Google Satellite",
+        max_native_zoom=20,
+        max_zoom=22,
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles=ESRI_IMAGERY_URL,
+        attr=ESRI_ATTRIBUTION,
+        name="Esri Satellite",
+        max_native_zoom=18,
+        max_zoom=22,
+    ).add_to(fmap)
+
+    folium.Polygon(
+        locations=[(p[0], p[1]) for p in points],
+        color="#F2B544",
+        weight=3,
+        fill=True,
+        fill_color="#F2B544",
+        fill_opacity=0.18,
+        tooltip="Selected Roof Area",
+    ).add_to(fmap)
+
+    for idx, corners in enumerate(placed_panels, start=1):
+        folium.Polygon(
+            locations=corners,
+            color="#FFFFFF",
+            weight=1,
+            fill=True,
+            fill_color="#1E88E5",
+            fill_opacity=0.88,
+            tooltip=f"Panel #{idx}",
+        ).add_to(fmap)
+
+    # Fit bounds tightly around the drawn roof polygon
+    lats = [p[0] for p in points]
+    lons = [p[1] for p in points]
+    fmap.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(30, 30))
     folium.LayerControl(position="topright", collapsed=True).add_to(fmap)
     return fmap
 
