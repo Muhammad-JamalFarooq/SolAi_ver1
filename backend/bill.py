@@ -6,16 +6,17 @@ Pipeline
 1. Read the uploaded PDF / image.
 2. Get text: embedded PDF text first, OCR for scans and photos
    (RapidOCR -> Tesseract -> Groq vision, whichever is installed/available).
-3. Split the text into overlapping chunks and rank them with TF-IDF vectors
+3. Bar-graph / history visual pass (when Groq key is available):
+   render the bill page and ask Groq Vision to read the 12-month consumption
+   bar graph / reading-history table directly so column/graph alignment is preserved.
+4. Split the text into overlapping chunks and rank them with TF-IDF vectors
    against a bill-specific query (consumption history, bill amount, address).
-4. Send the best chunks to Groq and ask for strict JSON.
+5. Send the best chunks to Groq and ask for strict JSON.
    If Groq is not configured or fails, fall back to regex extraction.
-5. Validate / normalise and return the dictionary promised to the UI.
-
-This module has no Streamlit imports so it can be tested on its own:
-
-    from backend.bill import analyze_bill
-    result = analyze_bill(open("bill.pdf", "rb"), groq_api_key="...")
+6. Pull each month and its unit consumption individually into a RAG-based
+   vector store (`month_vectors`: TF-IDF vectors with month + kWh metadata).
+7. Calculate `average_monthly_consumption` and `annual_consumption` strictly
+   from those individual monthly vectors.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ MONTH_FULL = [
 ]
 MONTH_ABBR = [m[:3] for m in MONTH_FULL]  # Jan, Feb, ...
 
-DEFAULT_LLM_MODEL = "openai/gpt-oss-120b"
+DEFAULT_LLM_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_VISION_MODEL = os.getenv(
     "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
 )
@@ -43,8 +44,8 @@ MAX_PDF_PAGES = 3            # bills are 1-2 pages; limit OCR cost
 CONTEXT_BUDGET_CHARS = 7000  # text sent to the LLM
 RETRIEVAL_QUERY = (
     "consumer address location city billing month units consumed kWh "
-    "reading history last twelve months consumption bill amount payable "
-    "within due date total current bill"
+    "reading history last twelve months consumption bar graph chart "
+    "bill amount payable within due date total current bill"
 )
 
 
@@ -204,6 +205,50 @@ def _vision_transcribe(image, api_key: str) -> str:
     return response.choices[0].message.content or ""
 
 
+def _vision_extract_history_from_graph(image, api_key: str) -> dict[str, Any]:
+    """
+    Use Groq Vision directly on the rendered bill page to extract the
+    monthly units from the bar graph / 12-month consumption history section.
+    """
+    from groq import Groq
+    encoded = base64.b64encode(_image_to_png_bytes(image)).decode()
+    client = Groq(api_key=api_key)
+    prompt = """Look carefully at the BAR GRAPH / CHART and/or 12-MONTH CONSUMPTION HISTORY TABLE on this electricity bill (e.g. K-Electric, LESCO, IESCO, FESCO, MEPCO, HESCO, PESCO).
+
+Return ONLY a JSON object with this exact shape:
+{
+  "history": [
+    {"month": "NOV 25", "units": 420, "bill_amount": 6850}
+  ],
+  "latest_units": 420,
+  "latest_bill_amount": 6850
+}
+
+Rules:
+- Read EVERY bar / row in the consumption bar graph or 12-month history table from oldest to newest.
+- Put ONLY the kWh / units consumed (NOT meter readings, NOT rupee amounts, NOT dates) in "units".
+- Read the exact number printed on top of each bar or in the Units/kWh column.
+- Do NOT invent values. Omit months that have no printed unit value.
+- If bill_amount for a month is not shown, use null.
+- Numbers must be plain numbers with no commas or currency symbols."""
+    response = client.chat.completions.create(
+        model=DEFAULT_VISION_MODEL,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url",
+                 "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+            ],
+        }],
+        temperature=0,
+        max_tokens=1500,
+        response_format={"type": "json_object"},
+    )
+    content = response.choices[0].message.content or "{}"
+    return json.loads(content)
+
+
 def _ocr_image(image, api_key: Optional[str]) -> tuple[str, str]:
     """Return (text, engine_name). Tries engines in order of preference."""
     errors = []
@@ -255,7 +300,7 @@ def extract_text(data: bytes, ext: str, api_key: Optional[str] = None) -> tuple[
 
 
 # ---------------------------------------------------------------------------
-# Chunking and vector retrieval
+# Chunking and vector retrieval (RAG)
 # ---------------------------------------------------------------------------
 
 def chunk_text(text: str, size: int = 700, overlap: int = 120) -> list[str]:
@@ -304,6 +349,65 @@ def retrieve_relevant_chunks(
     return [chunks[i] for i in sorted(chosen)]
 
 
+def build_monthly_rag_vectors(
+    history: list[dict[str, Any]],
+    source: str = "extracted",
+) -> list[dict[str, Any]]:
+    """
+    Convert each month and its unit consumption into an individual RAG vector
+    entry so average monthly consumption is always computed from verified,
+    per-month records.
+    """
+    if not history:
+        return []
+
+    docs = []
+    for row in history:
+        amount_txt = (
+            f"{row['bill_amount']:,.0f} PKR"
+            if row.get("bill_amount") is not None
+            else "N/A"
+        )
+        docs.append(
+            f"Month: {row['label']} | Units consumed: {row['units']} kWh | Bill amount: {amount_txt}"
+        )
+
+    vectors: list[list[float]] = []
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        mat = TfidfVectorizer(stop_words="english").fit_transform(docs).toarray()
+        vectors = [[round(float(x), 5) for x in vec] for vec in mat]
+    except Exception:
+        vectors = [[] for _ in docs]
+
+    records = []
+    for row, doc, vec in zip(history, docs, vectors):
+        records.append({
+            "month": row["label"],
+            "units": int(row["units"]),
+            "bill_amount": row.get("bill_amount"),
+            "source": source,
+            "text": doc,
+            "vector": vec,
+        })
+    return records
+
+
+def average_from_rag_vectors(month_vectors: list[dict[str, Any]]) -> tuple[Optional[float], Optional[int]]:
+    """Compute (average_monthly_units, annual_units) from individual monthly RAG vectors."""
+    units_list = [
+        int(rec["units"])
+        for rec in month_vectors
+        if rec.get("units") is not None and int(rec["units"]) > 0
+    ]
+    if not units_list:
+        return None, None
+    total = sum(units_list)
+    avg = round(total / len(units_list), 1)
+    annual = int(total) if len(units_list) >= 12 else int(round(avg * 12))
+    return avg, annual
+
+
 # ---------------------------------------------------------------------------
 # LLM extraction (Groq) and regex fallback
 # ---------------------------------------------------------------------------
@@ -323,13 +427,13 @@ _USER_PROMPT = """Extract these fields from the bill text below.
   "billing_month": string or null,    // e.g. "NOV 25"
   "latest_bill_amount": number or null,  // amount payable within due date, in rupees, no commas
   "latest_units": number or null,     // units (kWh) consumed in the latest billing month
-  "history": [                        // consumption history table, one entry per month
+  "history": [                        // consumption history table / bar graph labels, one entry per month
     {{"month": "NOV 25", "units": 420, "bill_amount": 6850}}
   ]
 }}
 
 Rules:
-- "history" is the table of previous months (often titled reading history,
+- "history" is the table or bar graph of previous months (often titled reading history,
   consumption history or last 12 months). Include the latest month too if it
   is listed. Use the month label exactly as printed. At most 12 entries.
 - Put ONLY kWh / units consumed (NOT meter readings and NOT rupee amounts) in "units".
@@ -496,23 +600,9 @@ def analyze_bill(
     model: str = DEFAULT_LLM_MODEL,
 ) -> dict[str, Any]:
     """
-    Read an electricity bill (PDF or image) and return:
-
-        location                      premises address as printed (str or "")
-        city                          city/town if found (str or "")
-        consumer_name                 str or ""
-        latest_bill_amount            float or None
-        latest_units                  int or None
-        monthly_consumption           {"Nov 2025": 420, ...} oldest -> newest
-        monthly_bills                 {"Nov 2025": 6850.0, ...} where printed
-        annual_consumption            int or None (sum of 12 months, else average x 12)
-        average_monthly_consumption   float or None
-        months_found                  int
-        method                        how the text was read
-        warnings                      list[str] for the user to verify
-        text_preview                  first part of the extracted text
-
-    Raises BillAnalysisError when the file cannot be read at all.
+    Read an electricity bill (PDF or image), extract monthly units from the bar
+    graph / consumption history into individual RAG vectors, and compute the
+    average monthly consumption directly from those vectors.
     """
     api_key = groq_api_key or os.getenv("GROQ_API_KEY")
     warnings: list[str] = []
@@ -537,14 +627,50 @@ def analyze_bill(
     else:
         warnings.append("GROQ_API_KEY is not configured; pattern matching was used instead.")
 
+    # Dedicated bar-graph / history vision pass when Groq key is available
+    vision_history: list[dict[str, Any]] = []
+    vision_data: dict[str, Any] = {}
+    if api_key:
+        try:
+            if ext == "pdf":
+                images = _pdf_to_images(data, scale=2.5)
+                page_img = images[0] if images else None
+            else:
+                from PIL import Image
+                page_img = Image.open(io.BytesIO(data)).convert("RGB")
+            if page_img is not None:
+                vision_data = _vision_extract_history_from_graph(page_img, api_key)
+                vision_history = _clean_history(vision_data.get("history"))
+        except Exception:
+            vision_history = []
+
     regex_data = _regex_extract(text)
-    history = _clean_history(extracted.get("history"))
-    if not history:
-        history = _clean_history(regex_data["history"])
+    text_history = _clean_history(extracted.get("history"))
+    regex_history = _clean_history(regex_data["history"])
+
+    # Prefer the bar-graph vision extraction when it returns a richer/cleaner history
+    history_source = "llm_text"
+    if len(vision_history) >= max(len(text_history), 3):
+        history = vision_history
+        history_source = "bar_graph_vision"
+    elif text_history:
+        history = text_history
+        history_source = "llm_text"
+    elif vision_history:
+        history = vision_history
+        history_source = "bar_graph_vision"
+    else:
+        history = regex_history
+        history_source = "regex"
         if history and api_key:
             warnings.append("Consumption history was read by pattern matching; please verify.")
 
+    # Build individual RAG-based vectors for each month & its unit consumption
+    month_vectors = build_monthly_rag_vectors(history, source=history_source)
+
     amount = _to_number(extracted.get("latest_bill_amount"))
+    if amount is None:
+        amount = _to_number(vision_data.get("latest_bill_amount"))
     if amount is None:
         amount = regex_data["latest_bill_amount"]
     if amount is not None and amount <= 0:
@@ -554,24 +680,25 @@ def analyze_bill(
     city = (extracted.get("city") or "").strip()
 
     latest_units = _to_number(extracted.get("latest_units"))
+    if latest_units is None:
+        latest_units = _to_number(vision_data.get("latest_units"))
     if latest_units is None and history:
         latest_units = history[-1]["units"] if all(r["year"] for r in history) else history[0]["units"]
     latest_units = int(round(latest_units)) if latest_units is not None else None
 
-    monthly_consumption = {r["label"]: r["units"] for r in history}
-    monthly_bills = {r["label"]: r["bill_amount"] for r in history if r["bill_amount"] is not None}
+    monthly_consumption = {rec["month"]: rec["units"] for rec in month_vectors}
+    monthly_bills = {
+        rec["month"]: rec["bill_amount"]
+        for rec in month_vectors
+        if rec.get("bill_amount") is not None
+    }
 
-    annual = average = None
-    non_zero_units = [u for u in monthly_consumption.values() if u > 0]
-    if non_zero_units:
-        total = sum(non_zero_units)
-        average = round(total / len(non_zero_units), 1)
-        if len(non_zero_units) >= 12:
-            annual = int(total)
-        else:
-            annual = int(round(average * 12))
+    # Calculate average monthly consumption directly from the monthly RAG vectors
+    average, annual = average_from_rag_vectors(month_vectors)
+    if average is not None:
+        if len(month_vectors) < 12:
             warnings.append(
-                f"Only {len(non_zero_units)} month(s) of history were found; "
+                f"Only {len(month_vectors)} month(s) of history were found; "
                 "annual consumption is estimated from their average."
             )
     elif latest_units and latest_units > 0:
@@ -589,6 +716,14 @@ def analyze_bill(
     if amount is None:
         warnings.append("The latest bill amount was not found; enter it manually.")
 
+    method_label = method
+    if history_source == "bar_graph_vision":
+        method_label += " + Bar-graph Vision + RAG vectors"
+    elif extracted:
+        method_label += " + Groq + RAG vectors"
+    else:
+        method_label += " + patterns + RAG vectors"
+
     return {
         "location": address,
         "city": city,
@@ -597,10 +732,12 @@ def analyze_bill(
         "latest_units": latest_units,
         "monthly_consumption": monthly_consumption,
         "monthly_bills": monthly_bills,
+        "month_vectors": month_vectors,
         "annual_consumption": annual,
         "average_monthly_consumption": average,
-        "months_found": len(history),
-        "method": method + (" + Groq" if extracted else " + patterns"),
+        "months_found": len(month_vectors),
+        "history_source": history_source,
+        "method": method_label,
         "warnings": warnings,
         "text_preview": text[:1500],
     }
