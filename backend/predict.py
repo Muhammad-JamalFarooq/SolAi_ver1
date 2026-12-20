@@ -16,6 +16,7 @@ No Streamlit imports; safe to unit-test.
 from __future__ import annotations
 
 import calendar
+import datetime
 import math
 from typing import Any, Mapping, Optional
 
@@ -27,6 +28,7 @@ PVGIS_URLS = (
     "https://re.jrc.ec.europa.eu/api/v5_2/PVcalc",
 )
 NASA_POWER_URL = "https://power.larc.nasa.gov/api/temporal/climatology/point"
+NASA_MONTHLY_URL = "https://power.larc.nasa.gov/api/temporal/monthly/point"
 
 # Relative performance versus the PVGIS baseline (crystalline silicon, 14 % losses).
 PANEL_FACTORS = {
@@ -56,9 +58,9 @@ SYSTEM_LABELS = {
 }
 
 # Defaults are assumptions for Pakistan; override per call when known.
-DEFAULT_TARIFF_PKR = 50.0   # effective Rs per unit when the bill is not available
-DEFAULT_EXPORT_PKR = 11.0   # Rs per exported unit under net billing
-NASA_PERFORMANCE_RATIO = 0.78  # includes ~8 % tilt gain over horizontal irradiance
+DEFAULT_TARIFF_PKR = 50.0        # effective Rs per unit when the bill is not available
+DEFAULT_EXPORT_PKR = 11.0        # Rs per exported unit under net billing
+NASA_PERFORMANCE_RATIO = 0.78    # includes ~8 % tilt gain over horizontal irradiance
 
 
 class PredictionError(RuntimeError):
@@ -145,6 +147,43 @@ def _fetch_nasa(lat: float, lon: float) -> dict[str, Any]:
     }
 
 
+def _fetch_nasa_previous_year(lat: float, lon: float, year: Optional[int] = None) -> dict[str, Any]:
+    """Fetch previous calendar year's monthly solar irradiance from NASA POWER and convert to kWh/kWp."""
+    import requests
+
+    target_year = year or (datetime.date.today().year - 1)
+    params = {
+        "parameters": "ALLSKY_SFC_SW_DWN",
+        "community": "RE",
+        "longitude": lon,
+        "latitude": lat,
+        "start": target_year,
+        "end": target_year,
+        "format": "JSON",
+    }
+    response = requests.get(NASA_MONTHLY_URL, params=params, timeout=20)
+    response.raise_for_status()
+    series = response.json()["properties"]["parameter"]["ALLSKY_SFC_SW_DWN"]
+
+    values = []
+    for index in range(12):
+        key = f"{target_year}{index + 1:02d}"
+        irradiance = float(series[key])  # kWh/m2/day
+        if irradiance < 0:
+            raise ValueError(f"NASA POWER missing data for {key}.")
+        days = calendar.monthrange(target_year, index + 1)[1]
+        values.append(irradiance * days * NASA_PERFORMANCE_RATIO)
+
+    return {
+        "monthly_kwh_per_kwp": values,
+        "source": f"NASA POWER ({target_year} actuals)",
+        "tilt_deg": None,
+        "azimuth_deg": None,
+        "is_estimate": False,
+        "year": target_year,
+    }
+
+
 def _latitude_estimate(lat: float) -> dict[str, Any]:
     """Coarse offline estimate: ~1,550 kWh/kWp near the tropics, falling with latitude."""
     annual = max(700.0, 1550.0 - 9.0 * max(0.0, abs(lat) - 20.0))
@@ -193,6 +232,36 @@ def get_solar_resource(latitude: float, longitude: float) -> dict[str, Any]:
     estimate = _latitude_estimate(key[0])
     estimate["lookup_errors"] = errors
     return estimate
+
+
+def predict_nasa_previous_year_monthly(
+    latitude: float,
+    longitude: float,
+    capacity_kw: float,
+    panel_type: str,
+    system_type: str,
+    year: Optional[int] = None,
+) -> tuple[dict[str, float], str]:
+    """Return ({month_name: kwh}, source_label) using previous year's NASA POWER data."""
+    if capacity_kw is None or capacity_kw <= 0:
+        raise PredictionError("capacity_kw must be greater than zero.")
+    system = normalize_system_type(system_type)
+    factor = _panel_factor(panel_type) * SYSTEM_FACTORS[system]
+
+    try:
+        nasa = _fetch_nasa_previous_year(float(latitude), float(longitude), year=year)
+        monthly = {
+            month: round(kwh_per_kwp * factor * capacity_kw, 1)
+            for month, kwh_per_kwp in zip(MONTHS, nasa["monthly_kwh_per_kwp"])
+        }
+        return monthly, nasa["source"]
+    except Exception:
+        resource = get_solar_resource(latitude, longitude)
+        monthly = {
+            month: round(kwh_per_kwp * factor * capacity_kw, 1)
+            for month, kwh_per_kwp in zip(MONTHS, resource["monthly_kwh_per_kwp"])
+        }
+        return monthly, resource["source"]
 
 
 # ---------------------------------------------------------------------------
