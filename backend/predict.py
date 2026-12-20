@@ -252,17 +252,17 @@ def predict_generation(
     tariff_per_unit (effective Rs per unit from the bill) and export_rate.
 
     Returns:
-        monthly_generation     {"January": kWh, ...}
+        monthly_generation        {"January": kWh, ...}
         annual_generation_kwh
-        annual_savings         Rs per year
+        annual_savings            Rs per year
         estimated_annual_savings  alias of annual_savings for contract compatibility
-        performance_ratio      effective overall performance ratio
-        monthly_savings        {"January": Rs, ...}
+        performance_ratio         effective overall performance ratio
+        monthly_savings           {"January": Rs, ...}
         specific_yield_kwh_per_kwp
-        daily_profile          [{"hour", "generation_kw"}, ...] typical day
-        consumption_offset_pct share of annual usage covered (None without usage data)
+        daily_profile             [{"hour", "generation_kw"}, ...] typical day
+        consumption_offset_pct    share of annual usage covered (None without usage data)
         data_source, data_is_estimate, tilt_deg, tariff_used, export_rate_used
-        assumptions            list[str]
+        assumptions               list[str]
     """
     if capacity_kw is None or capacity_kw <= 0:
         raise PredictionError("capacity_kw must be greater than zero.")
