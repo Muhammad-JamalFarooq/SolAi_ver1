@@ -285,3 +285,23 @@ def recommend_system(
         "reasons": [f"Sized against {base['data_source']} at ({latitude:.4f}, {longitude:.4f})."],
         "data_source": base["data_source"],
     }
+
+
+def predict_nasa_previous_year_monthly(
+    latitude: float,
+    longitude: float,
+    capacity_kw: float,
+    panel_type: str,
+    system_type: str,
+    year: int = 2025,
+) -> tuple[dict[str, float], str]:
+    """Compatibility wrapper for app.py using the 2025 NASA POWER monthly forecast."""
+    result = predict_generation(
+        latitude=latitude,
+        longitude=longitude,
+        capacity_kw=capacity_kw,
+        panel_type=panel_type,
+        system_type=system_type,
+        reference_year=year,
+    )
+    return result["monthly_generation"], result["data_source"]
