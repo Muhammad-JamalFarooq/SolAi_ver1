@@ -884,17 +884,22 @@ def catalog_mtime():
 
 
 @st.cache_data(show_spinner=False)
-def _cached_reference_panel(mtime):
-    return quote_backend.get_reference_panel()
+def _cached_reference_panel(mtime, panel_brand="", panel_model=""):
+    return quote_backend.get_reference_panel(
+        panel_brand=panel_brand or None,
+        panel_model=panel_model or None,
+    )
 
 
 @st.cache_data(show_spinner=False)
-def _cached_quote(capacity_kw, num_panels, system_type, battery, mtime):
+def _cached_quote(capacity_kw, num_panels, system_type, battery, mtime, panel_brand="", panel_model=""):
     return quote_backend.generate_quote(
         capacity_kw=capacity_kw,
         num_panels=int(num_panels),
         system_type=system_type,
         battery_required=bool(battery),
+        panel_brand=panel_brand or None,
+        panel_model=panel_model or None,
     )
 
 
@@ -967,10 +972,14 @@ def get_catalog_panels():
         return []
 
 
-def reference_panel():
-    """Return (panel_dict, error_message)."""
+def reference_panel(panel_brand="", panel_model=""):
+    """Return (panel_dict, error_message) for the chosen roof panel (or catalog default)."""
+    if not panel_brand and not panel_model:
+        roof_state = ss.get("roof") or {}
+        panel_brand = roof_state.get("panel_brand", "")
+        panel_model = roof_state.get("panel_model", "")
     try:
-        return _cached_reference_panel(catalog_mtime()), ""
+        return _cached_reference_panel(catalog_mtime(), panel_brand, panel_model), ""
     except FileNotFoundError:
         return None, (
             "The price catalogue (solar_catalog.xlsx) was not found. "
@@ -980,8 +989,12 @@ def reference_panel():
         return None, f"The price catalogue could not be read: {exc}"
 
 
-def quote_for(capacity_kw, num_panels, system_type, battery):
-    """Return (quote, error_message)."""
+def quote_for(capacity_kw, num_panels, system_type, battery, panel_brand="", panel_model=""):
+    """Return (quote, error_message) using the panel chosen in Roof & Capacity."""
+    if not panel_brand and not panel_model:
+        roof_state = ss.get("roof") or {}
+        panel_brand = roof_state.get("panel_brand", "")
+        panel_model = roof_state.get("panel_model", "")
     try:
         return (
             _cached_quote(
@@ -990,6 +1003,8 @@ def quote_for(capacity_kw, num_panels, system_type, battery):
                 system_type,
                 bool(battery),
                 catalog_mtime(),
+                panel_brand,
+                panel_model,
             ),
             "",
         )
