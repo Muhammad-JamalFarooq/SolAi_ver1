@@ -1,0 +1,15 @@
+streamlit==1.68.0
+pandas
+plotly
+folium
+streamlit-folium
+requests
+openpyxl
+scikit-learn
+groq
+pypdf
+pypdfium2
+pillow
+numpy
+rapidocr-onnxruntime
+reportlab
