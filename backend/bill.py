@@ -34,7 +34,7 @@ MONTH_FULL = [
 ]
 MONTH_ABBR = [m[:3] for m in MONTH_FULL]  # Jan, Feb, ...
 
-DEFAULT_LLM_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_LLM_MODEL = "openai/gpt-oss-120b"
 DEFAULT_VISION_MODEL = os.getenv(
     "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
 )
