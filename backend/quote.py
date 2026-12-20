@@ -121,15 +121,33 @@ def _product_record(row: pd.Series, quantity: Decimal, notes: str = "") -> dict[
     }
 
 
-def _select_panel(items: pd.DataFrame) -> pd.Series:
+def _select_panel(
+    items: pd.DataFrame,
+    panel_brand: Optional[str] = None,
+    panel_model: Optional[str] = None,
+) -> pd.Series:
     panels = _find_category(items, "panel")
     if panels.empty:
         raise QuotationError("No solar panels were found in the catalogue.")
     panels = panels[pd.to_numeric(panels["power_w"], errors="coerce").notna()]
     if panels.empty:
         raise QuotationError("Panel power_w values are missing from the catalogue.")
-    # Deterministic policy: use the highest-wattage panel; among ties, choose the
-    # lowest unit price. The selected model and price remain catalogue-derived.
+    # Prefer the exact panel chosen in Roof & Capacity when provided
+    if panel_brand or panel_model:
+        b = (panel_brand or "").strip().lower()
+        m = (panel_model or "").strip().lower()
+        brand_col = panels["brand"].fillna("").astype(str).str.strip().str.lower()
+        model_col = panels["model"].fillna("").astype(str).str.strip().str.lower()
+        matched = panels
+        if b and m:
+            matched = panels[(brand_col == b) & (model_col == m)]
+        elif m:
+            matched = panels[model_col == m]
+        elif b:
+            matched = panels[brand_col == b]
+        if not matched.empty:
+            return matched.iloc[0]
+    # Deterministic fallback: highest-wattage panel; among ties, lowest unit price.
     panels = panels.assign(
         _power=pd.to_numeric(panels["power_w"], errors="coerce"),
         _price=pd.to_numeric(panels["unit_price"], errors="coerce"),
@@ -137,7 +155,11 @@ def _select_panel(items: pd.DataFrame) -> pd.Series:
     return panels.iloc[0]
 
 
-def get_reference_panel(catalog_path: Optional[str | Path] = None) -> dict[str, Any]:
+def get_reference_panel(
+    catalog_path: Optional[str | Path] = None,
+    panel_brand: Optional[str] = None,
+    panel_model: Optional[str] = None,
+) -> dict[str, Any]:
     """
     Return the catalogue panel that generate_quote() will price (wattage, model, price).
 
@@ -145,7 +167,7 @@ def get_reference_panel(catalog_path: Optional[str | Path] = None) -> dict[str, 
     matches the quotation engine exactly.
     """
     items, _ = load_catalog(catalog_path)
-    panel = _select_panel(items)
+    panel = _select_panel(items, panel_brand=panel_brand, panel_model=panel_model)
     return {
         "brand": "" if pd.isna(panel.get("brand")) else str(panel.get("brand")),
         "model": "" if pd.isna(panel.get("model")) else str(panel.get("model")),
@@ -226,6 +248,8 @@ def generate_quote(
     system_type: str,
     battery_required: bool,
     catalog_path: Optional[str | Path] = None,
+    panel_brand: Optional[str] = None,
+    panel_model: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Generate a deterministic itemized quotation from solar_catalog.xlsx.
@@ -254,7 +278,7 @@ def generate_quote(
         )
 
     items, standards = load_catalog(catalog_path)
-    panel = _select_panel(items)
+    panel = _select_panel(items, panel_brand=panel_brand, panel_model=panel_model)
     panel_w = _decimal(panel["power_w"], "panel.power_w")
     actual_capacity = (panel_w * Decimal(num_panels)) / Decimal("1000")
     difference_ratio = abs(actual_capacity - requested_capacity) / requested_capacity
