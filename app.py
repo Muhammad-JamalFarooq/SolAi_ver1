@@ -2249,17 +2249,24 @@ def page_prediction():
 
     # ---- Monthly chart ----------------------------------------------------
 
+    # ---- Monthly chart ----------------------------------------------------
+
     st.write("")
+
+    months = predict_backend.MONTHS
+    nasa_monthly, nasa_source = predict_backend.predict_nasa_previous_year_monthly(
+        latitude=roof["latitude"],
+        longitude=roof["longitude"],
+        capacity_kw=capacity_kw,
+        panel_type=roof["panel_type"],
+        system_type=system_type,
+    )
+    generation = [nasa_monthly[m] for m in months]
 
     section_heading(
         "Monthly solar production",
-        "Expected generation for each month"
-        + (", compared with your usage." if consumption_series(site_info) else "."),
+        f"Expected generation for each month based on {nasa_source}.",
     )
-
-    months = predict_backend.MONTHS
-    generation = [prediction["monthly_generation"][m] for m in months]
-    usage = consumption_series(site_info)
 
     with st.container(border=True):
 
@@ -2275,27 +2282,16 @@ def page_prediction():
             )
         )
 
-        if usage:
-            monthly_chart.add_trace(
-                go.Scatter(
-                    x=[m[:3] for m in months],
-                    y=usage,
-                    name="Your usage (kWh)",
-                    mode="lines+markers",
-                    line=dict(color="#E0A02B", width=3),
-                )
-            )
-
         monthly_chart.update_layout(
-            title="Monthly solar generation",
+            title=f"Monthly solar generation ({nasa_source})",
             yaxis_title="Energy (kWh)",
+            yaxis=dict(rangemode="tozero", zeroline=True),
             legend=dict(orientation="h", y=-0.15),
         )
 
         style_figure(monthly_chart, 400)
 
         st.plotly_chart(monthly_chart, **PLOT_FULL)
-
     # ---- Daily chart ------------------------------------------------------
 
     st.write("")
