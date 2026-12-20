@@ -18,7 +18,7 @@ from backend import quote as quote_backend
 # =========================================================
 
 st.set_page_config(
-    page_title="SolarAI | Solar Planning",
+    page_title="SolAi | Solar Planning",
     page_icon="☀️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -795,7 +795,7 @@ def footer():
     st.write("")
 
     st.caption(
-        "SolarAI provides preliminary planning information. Generation figures are "
+        "SolAi provides preliminary planning information. Generation figures are "
         "modelled estimates and quotations come from the supplied price catalogue; "
         "neither is a final engineering design or a binding offer."
     )
@@ -1055,7 +1055,7 @@ st.sidebar.markdown(
     '<div class="brand">'
     '<div class="brand-mark">☀</div>'
     "<div>"
-    '<div class="brand-name">SolarAI</div>'
+    '<div class="brand-name">SolAi</div>'
     '<div class="brand-tag">Solar planning workspace</div>'
     "</div></div>",
     unsafe_allow_html=True,
@@ -1189,7 +1189,7 @@ def page_home():
 
     st.write("")
 
-    section_heading("Why use SolarAI")
+    section_heading("Why use SolAi")
 
     col1, col2, col3 = st.columns(3, gap="large")
 
@@ -2708,7 +2708,7 @@ def page_cost():
             st.download_button(
                 "Download quotation summary (PDF)",
                 data=pdf_bytes,
-                file_name="SolarAI_Quotation.pdf",
+                file_name="SolAi_Quotation.pdf",
                 mime="application/pdf",
                 type="primary",
                 **BTN_FULL,
