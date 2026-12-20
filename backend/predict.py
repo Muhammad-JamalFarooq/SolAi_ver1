@@ -2,9 +2,9 @@
 Solar generation forecast, savings and system recommendation (Task 3).
 
 Data sources for the energy yield of a 1 kWp array at the site, tried in order:
-  1. PVGIS (EU JRC) PVcalc  - modelled PV output at the optimum fixed tilt
-  2. NASA POWER climatology - solar irradiance converted with a performance ratio
-  3. Latitude-based estimate - last resort, flagged clearly in the result
+1. PVGIS (EU JRC) PVcalc  - modelled PV output at the optimum fixed tilt
+2. NASA POWER climatology - solar irradiance converted with a performance ratio
+3. Latitude-based estimate - last resort, flagged clearly in the result
 
 Everything after the yield lookup (panel type, system type, savings) is plain,
 documented arithmetic. Assumptions are returned with every result so the UI
@@ -255,6 +255,8 @@ def predict_generation(
         monthly_generation     {"January": kWh, ...}
         annual_generation_kwh
         annual_savings         Rs per year
+        estimated_annual_savings  alias of annual_savings for contract compatibility
+        performance_ratio      effective overall performance ratio
         monthly_savings        {"January": Rs, ...}
         specific_yield_kwh_per_kwp
         daily_profile          [{"hour", "generation_kw"}, ...] typical day
@@ -287,6 +289,10 @@ def predict_generation(
         used_total += used
         monthly_savings.append(round(used * tariff + exported * export_rate))
 
+    annual_savings = float(sum(monthly_savings))
+    base_pr = 0.86 if resource.get("source") == "PVGIS (EU JRC)" else NASA_PERFORMANCE_RATIO
+    performance_ratio = round(factor * base_pr, 3)
+
     offset_pct = None
     if consumption is not None and sum(consumption) > 0:
         offset_pct = round(100.0 * min(annual_generation, sum(consumption)) / sum(consumption), 1)
@@ -313,7 +319,9 @@ def predict_generation(
     return {
         "monthly_generation": dict(zip(MONTHS, generation)),
         "annual_generation_kwh": annual_generation,
-        "annual_savings": float(sum(monthly_savings)),
+        "annual_savings": annual_savings,
+        "estimated_annual_savings": annual_savings,
+        "performance_ratio": performance_ratio,
         "monthly_savings": dict(zip(MONTHS, monthly_savings)),
         "specific_yield_kwh_per_kwp": round(sum(per_kwp), 1),
         "daily_profile": _daily_profile(annual_generation / 365.0),
