@@ -1669,8 +1669,7 @@ def page_roof():
                 else "—"
             )
             st.caption(
-                f"**Module footprint:** {panel_length:.3f} m × {panel_width:.3f} m = {panel_area_sqm:.2f} m²  
-"
+                f"**Module footprint:** {panel_length:.3f} m × {panel_width:.3f} m = {panel_area_sqm:.2f} m²  \n"
                 f"**Catalog price:** {price_txt} · **Warranty:** {warranty_txt}"
             )
             if selected_panel.get("rag_summary"):
