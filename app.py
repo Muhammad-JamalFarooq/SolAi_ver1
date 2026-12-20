@@ -1658,7 +1658,7 @@ def page_roof():
                 folium_args = {
                     "key": f"roof_map_{ss['map_version']}",
                     "height": 520,
-                    "returned_objects": ["all_drawings"],
+                    "returned_objects": ["all_drawings", "last_active_drawing"],
                 }
 
                 if "use_container_width" in inspect.signature(st_folium).parameters:
@@ -1668,9 +1668,17 @@ def page_roof():
 
                 map_state = st_folium(ss["roof_map_obj"], **folium_args) or {}
                 drawings = map_state.get("all_drawings")
+                last_drawing = map_state.get("last_active_drawing")
 
-                if drawings is not None:
-                    ss["roof_draft"] = roof_map.drawings_to_polygon(drawings)
+                poly_from_all = roof_map.drawings_to_polygon(drawings) if drawings else None
+                poly_from_last = (
+                    roof_map.drawings_to_polygon([last_drawing]) if last_drawing else None
+                )
+
+                if poly_from_all:
+                    ss["roof_draft"] = poly_from_all
+                elif poly_from_last:
+                    ss["roof_draft"] = poly_from_last
 
                 polygon = ss.get("roof_draft") or saved_roof.get("polygon")
 
@@ -1724,34 +1732,86 @@ def page_roof():
     with st.container(border=True):
 
         if capacity:
+            placed_panels = []
+            if polygon:
+                st.write("")
+                ctrl1, ctrl2, ctrl3 = st.columns([1.2, 1.8, 1.0])
+                with ctrl1:
+                    panel_orient = st.radio(
+                        "Panel orientation",
+                        ["Portrait", "Landscape"],
+                        horizontal=True,
+                        key="r_orient",
+                    )
+                with ctrl2:
+                    panel_angle = st.slider(
+                        "Array rotation angle (°)",
+                        min_value=0,
+                        max_value=175,
+                        step=5,
+                        key="r_angle",
+                        help="Rotate panels to align with your roof edge and fit more panels.",
+                    )
+                with ctrl3:
+                    st.write("")
+                    if st.button("Auto-optimize layout", key="r_auto_opt", **BTN_FULL):
+                        best_o, best_a, _ = roof_map.find_best_panel_layout(
+                            polygon,
+                            panel_area=spec["area_sqm"],
+                            step_deg=5,
+                        )
+                        ss["r_orient"] = best_o
+                        ss["r_angle"] = int(best_a)
+                        st.rerun()
+
+                placed_panels = roof_map.place_panels_in_polygon(
+                    polygon,
+                    panel_area=spec["area_sqm"],
+                    orientation=panel_orient,
+                    rotation_deg=float(panel_angle),
+                )
+                placed_count = len(placed_panels)
+                placed_kw = round(placed_count * spec["wattage"] / 1000.0, 2)
+                capacity["maximum_panels"] = placed_count
+                capacity["maximum_capacity_kw"] = placed_kw
+
             col1, col2, col3, col4 = st.columns(4)
 
-            col1.metric("Roof area", f"{capacity['roof_area_sqm']:,.0f} m²")
-            col2.metric("Usable area", f"{capacity['usable_area_sqm']:,.0f} m²")
-            col3.metric("Maximum panels", f"{capacity['maximum_panels']:,}")
-            col4.metric("Maximum capacity", f"{capacity['maximum_capacity_kw']:,.2f} kW")
+            col1.metric("Selected Area", f"{capacity['roof_area_sqm']:,.1f} m²")
+            col2.metric("Total Panels Placed", f"{capacity['maximum_panels']:,} Panels")
+            col3.metric("System Capacity", f"{capacity['maximum_capacity_kw']:,.2f} kW")
+            col4.metric("Selected Hardware", f"{panel_type} ({spec['wattage']:.0f} W)")
 
             if capacity["maximum_panels"] < 1:
-                st.error("This area is too small for even one panel.")
+                st.error("This area is too small for even one panel with the current orientation/angle. Try Auto-optimize layout.")
             elif polygon:
                 st.write("")
                 try:
+                    from streamlit_folium import st_folium as _st_folium_layout
+                    layout_map = roof_map.build_panel_layout_map(polygon, placed_panels)
+                    layout_args = {
+                        "key": f"layout_map_{ss['map_version']}_{ss.get('r_orient','P')}_{ss.get('r_angle',0)}_{len(placed_panels)}",
+                        "height": 460,
+                        "returned_objects": [],
+                    }
+                    if "use_container_width" in inspect.signature(_st_folium_layout).parameters:
+                        layout_args["use_container_width"] = True
+                    else:
+                        layout_args["width"] = 1100
+                    _st_folium_layout(layout_map, **layout_args)
+                except Exception:
                     preview_img = roof_map.render_roof_panel_image(
                         polygon,
                         panel_area=spec["area_sqm"],
                         usable_area_factor=usable_pct / 100,
-                        max_panels=capacity["maximum_panels"],
+                        orientation=ss.get("r_orient", "Portrait"),
+                        rotation_deg=float(ss.get("r_angle", 0)),
                     )
                     st.image(
                         preview_img,
-                        caption=(
-                            f"Estimated panel placement ({capacity['maximum_panels']} "
-                            f"{panel_type} panels, {capacity['maximum_capacity_kw']:,.2f} kW DC)"
-                        ),
+                        caption=f"Estimated panel placement ({len(placed_panels)} panels)",
                         use_container_width=True,
                     )
-                except Exception as exc:
-                    st.caption(f"Roof preview image could not be rendered: {exc}")
         else:
             placeholder(
                 "Your roof capacity will appear here",
