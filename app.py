@@ -1639,26 +1639,19 @@ def page_roof():
 
             if st_folium is not None:
 
-                map_key = (
-                    round(latitude, 5),
-                    round(longitude, 5),
-                    zoom,
-                    ss["map_version"],
+                # Build a fresh Folium map on every rerun (same pattern as the working
+                # solar_pv_planner_app.py) so st_folium does not reload/reset the iframe
+                # when a drawing is committed.
+                input_map = roof_map.build_roof_map(
+                    latitude,
+                    longitude,
+                    zoom=zoom,
+                    polygon=saved_roof.get("polygon"),
                 )
-
-                if ss.get("roof_map_key") != map_key:
-                    ss["roof_map_obj"] = roof_map.build_roof_map(
-                        latitude,
-                        longitude,
-                        zoom=zoom,
-                        polygon=saved_roof.get("polygon"),
-                    )
-                    ss["roof_map_key"] = map_key
 
                 folium_args = {
                     "key": f"roof_map_{ss['map_version']}",
                     "height": 520,
-                    "returned_objects": ["all_drawings", "last_active_drawing"],
                 }
 
                 if "use_container_width" in inspect.signature(st_folium).parameters:
@@ -1666,7 +1659,7 @@ def page_roof():
                 else:
                     folium_args["width"] = 1100
 
-                map_state = st_folium(ss["roof_map_obj"], **folium_args) or {}
+                map_state = st_folium(input_map, **folium_args) or {}
                 drawings = map_state.get("all_drawings")
                 last_drawing = map_state.get("last_active_drawing")
 
